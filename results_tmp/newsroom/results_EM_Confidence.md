@@ -47,17 +47,20 @@ reference ceiling.
 
 **Headline — averaged over the four dimensions.**
 
-| aggregator | uses labels? | **ρ (avg)** |
-|---|---|---|
-| mean of expected ratings — the simple baseline | no | 0.6482 |
-| Ordinal Dawid–Skene — best classical latent-truth model | no | 0.6494 |
-| quantile scale fix, then mean | no | **0.6524** |
-| variant 2 — IRT EM, γ = 0 | no | 0.6522 |
-| **variant 5 — GRACE (ours)** | no | 0.6518 |
-| best linear weighting of the 5 judges | **yes** | 0.6594 |
+| aggregator | uses labels? | **ρ (avg)** | **vs simple mean** |
+|---|---|---|---|
+| mean of the panel ratings | no | 0.6376 | — |
+| mean of expected ratings — the simple baseline | no | 0.6482 | +0.0106 |
+| Ordinal Dawid–Skene — best classical latent-truth model | no | 0.6494 | +0.0118 |
+| quantile scale fix, then mean | no | **0.6524** | **+0.0148** |
+| AGORA, IRT EM, γ = 0 | no | 0.6522 | +0.0146 |
+| **GRACE — Graded Response with Adaptive Confidence Estimation** | no | 0.6518 | +0.0142 |
+| best linear weighting of the 5 judges | **yes** | 0.6594 | +0.0218 |
 
-GRACE neither gains nor loses against the γ = 0 model it extends (−0.0004), and the whole
-label-free field sits inside 0.004 of itself. Full breakdown below.
+Reading the whole distribution instead of the emitted digit is worth +0.011; everything
+after that — latent-truth models, scale normalisation, GRACE — buys a further +0.004 in
+total, and GRACE neither gains nor loses against the γ = 0 model it extends (−0.0004).
+Full breakdown below.
 
 **Per dimension.**
 
