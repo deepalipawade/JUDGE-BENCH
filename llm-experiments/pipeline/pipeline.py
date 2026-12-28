@@ -37,8 +37,10 @@ import config
 from utils.aggregation import (
     DECODE, ENCODE, extract_vote_matrix,
     run_dawid_skene, run_isp, run_iwmv, run_majority, run_owi,
+    run_weighted_majority,
 )
 from utils.mace import run_mace
+from utils.glad import run_glad
 from utils.api import (
     SERVICE_ACCOUNT_PATH, dispatch, init_clients,
 )
@@ -52,7 +54,8 @@ from utils.metrics import (
 ROOT = Path(__file__).resolve().parents[2]
 
 _RESULTS_ROOTS = {
-    "memerag": ROOT / "results_tmp" / "memerag_ext",
+    # "memerag": ROOT / "results_tmp" / "memerag_ext",          # original panel (7 judges)
+    "memerag": ROOT / "results_tmp" / "memerag_ext" / "verbalized_confidence",  # verbalized-confidence experiment
     "qags":    ROOT / "results_tmp" / "qags",
 }
 
@@ -61,17 +64,32 @@ def _results_root() -> Path:
 
 RESULTS_ROOT = ROOT / "results_tmp" / "memerag_ext"   # kept for any legacy direct references
 
-AGGREGATOR_PROMPT = (
+_AGGREGATOR_PROMPT_BASE = (
     "You are a strict factual-consistency evaluator.\n"
     "Task: Decide whether the answer segment is fully supported by the evidence passages.\n\n"
     "Use the provided judge outputs as evidence, but do not blindly follow them.\n"
-    "If the judges disagree, prefer the reasoning most directly grounded in the passages.\n\n"
+    "{confidence_instruction}"
     "Output format:\n"
     "<Answer>Supported</Answer> or <Answer>Not Supported</Answer>\n"
     "<Reasoning>Your concise reasoning here</Reasoning>\n\n"
     "ORIGINAL TASK:\n{task_prompt}\n\n"
     "JUDGE RESPONSES:\n{judge_responses}\n"
 )
+
+_CONFIDENCE_INSTRUCTION = (
+    "Consider each judge's confidence level alongside their reasoning. "
+    "High-confidence responses grounded directly in the passages carry more weight than low-confidence ones.\n\n"
+)
+
+def _aggregator_prompt(include_confidence: bool) -> str:
+    return _AGGREGATOR_PROMPT_BASE.format(
+        confidence_instruction=_CONFIDENCE_INSTRUCTION if include_confidence else "",
+        task_prompt="{task_prompt}",
+        judge_responses="{judge_responses}",
+    )
+
+# Default prompt (with confidence) — kept for backward compat references
+AGGREGATOR_PROMPT = _aggregator_prompt(include_confidence=True)
 
 TASK_PROMPT = (
     "Evidence Passages:\n{context}\n\n"
@@ -156,7 +174,7 @@ def _normalize_qags_records(records: list[dict]) -> list[dict]:
     return records
 
 
-def build_prompt(record: dict[str, Any], panel: list[str]) -> str:
+def build_prompt(record: dict[str, Any], panel: list[str], include_confidence: bool = True) -> str:
     if getattr(config, "DATASET", "memerag") != "memerag":
         task = record.get("prompt", "")
     else:
@@ -168,11 +186,19 @@ def build_prompt(record: dict[str, Any], panel: list[str]) -> str:
         )
     responses = ""
     for m in panel:
-        info   = record.get("model_outputs", {}).get(m, {})
-        label  = info.get("label")  or "N/A"
-        reason = info.get("reason") or info.get("reasoning") or "N/A"
-        responses += f"Judge {m}:\n  Label: {label}\n  Reasoning: {reason}\n\n"
-    return AGGREGATOR_PROMPT.format(task_prompt=task, judge_responses=responses)
+        info       = record.get("model_outputs", {}).get(m, {})
+        label      = info.get("label")  or "N/A"
+        reason     = info.get("reason") or info.get("reasoning") or "N/A"
+        confidence = info.get("confidence")
+        conf_score = info.get("confidence_score")
+        if include_confidence and confidence is not None:
+            conf_str = f"{confidence}"
+            if conf_score is not None:
+                conf_str += f" ({conf_score:.2f})"
+            responses += f"Judge {m}:\n  Label: {label}\n  Confidence: {conf_str}\n  Reasoning: {reason}\n\n"
+        else:
+            responses += f"Judge {m}:\n  Label: {label}\n  Reasoning: {reason}\n\n"
+    return _aggregator_prompt(include_confidence).format(task_prompt=task, judge_responses=responses)
 
 
 def _bacc_from_records(records: list[dict], model: str) -> float | None:
@@ -430,6 +456,20 @@ def run_algo_aggregation(
 ) -> tuple[list[tuple[str, float | None, float | None]], dict | None]:
     active_models, matrix = extract_vote_matrix(records, proposers)
     save_vote_matrix(records, active_models, matrix, lang)
+
+    # Build confidence_scores for weighted_majority: model → [score|None per sample]
+    confidence_scores: dict[str, list[float | None]] = {
+        m: [
+            (rec.get("model_outputs") or {}).get(m, {}).get("confidence_score")
+            for rec in records
+        ]
+        for m in active_models
+    }
+    n_with_conf = sum(
+        1 for m in active_models
+        for s in confidence_scores[m] if s is not None
+    )
+
     table_rows: list[tuple[str, float | None, float | None]] = []
     metrics:      dict[str, Any] = {}
     method_params: dict[str, Any] = {}
@@ -443,6 +483,18 @@ def run_algo_aggregation(
 
         if algo == "majority":
             int_labels = run_majority(active_models, matrix)
+
+        elif algo == "weighted_majority":
+            int_labels = run_weighted_majority(active_models, matrix, confidence_scores)
+            n_scores_available = sum(
+                1 for m in active_models for s in confidence_scores[m] if s is not None
+            )
+            total_slots = len(active_models) * len(records)
+            method_params["weighted_majority"] = {
+                "confidence_scores_available": n_scores_available,
+                "total_judge_slots": total_slots,
+                "coverage_pct": round(100 * n_scores_available / total_slots, 1) if total_slots else 0,
+            }
 
         elif algo == "isp":
             int_labels, isp_cond = run_isp(active_models, matrix)
@@ -499,6 +551,24 @@ def run_algo_aggregation(
             for r, ent in zip(records, mace_entropy):
                 r["__mace_entropy"] = ent if not math.isnan(ent) else None
 
+        elif algo == "glad":
+            int_labels, glad_abilities, glad_easiness, glad_entropy = run_glad(
+                active_models, matrix
+            )
+            valid_ease = [e for e in glad_easiness if e is not None]
+            method_params["glad"] = {
+                "per_model_ability": {m: round(glad_abilities[m], 4) for m in active_models},
+                "n_iter": 100,
+                "tol": 1e-5,
+                "item_easiness_mean":  round(sum(valid_ease) / len(valid_ease), 4) if valid_ease else None,
+                "item_easiness_min":   round(min(valid_ease), 4) if valid_ease else None,
+                "item_easiness_max":   round(max(valid_ease), 4) if valid_ease else None,
+                "n_hard_items_lt05":   sum(1 for e in valid_ease if e < 0.5),
+            }
+            for r, ease, ent in zip(records, glad_easiness, glad_entropy):
+                r["__glad_easiness"] = round(ease, 4) if ease is not None else None
+                r["__glad_entropy"]  = round(ent, 4)  if ent  is not None else None
+
         else:
             print("unknown — skipping")
             continue
@@ -514,7 +584,11 @@ def run_algo_aggregation(
         print(f"bacc={fmt(bacc)}  kappa={fmt(kappa)}")
 
         # Per-model diagnostics
-        if algo == "majority":
+        if algo == "weighted_majority":
+            p = method_params["weighted_majority"]
+            print(f"    Confidence scores available: {p['confidence_scores_available']}/{p['total_judge_slots']} slots ({p['coverage_pct']}%)")
+
+        elif algo == "majority":
             n_items = len(next(iter(matrix.values())))
             split_counts: dict[str, int] = {}
             for i in range(n_items):
@@ -585,6 +659,21 @@ def run_algo_aggregation(
                 flag = "  [?spammer]" if mace_competence[m] < 0.30 else ""
                 print(f"      {m:<44} {mace_competence[m]:>11.4f}  {rank:<4}{flag}")
 
+        elif algo == "glad":
+            method_params["glad"]["balanced_accuracy"] = pct(bacc)
+            method_params["glad"]["cohen_kappa"]       = pct(kappa)
+            ranked_glad = sorted(active_models, key=lambda m: glad_abilities[m], reverse=True)
+            p = method_params["glad"]
+            print(f"    Per-model ability (GLAD)  [alpha: higher = more reliable, negative = adversarial]:")
+            print()
+            print(f"      {'Model':<44} {'alpha':>8}  rank")
+            for rank, m in enumerate(ranked_glad, 1):
+                bar = "█" * max(0, int(glad_abilities[m] * 3))
+                print(f"      {m:<44} {glad_abilities[m]:>8.4f}  {rank:<4}  {bar}")
+            print()
+            print(f"    Item easiness (beta)  [lower = harder/more ambiguous]:")
+            print(f"      Mean={p['item_easiness_mean']}  Min={p['item_easiness_min']}  Max={p['item_easiness_max']}  Hard(<0.5)={p['n_hard_items_lt05']}")
+
     # DS reliability analysis (ranking + robustness) — only if DS was run
     if ds_alpha is not None:
         print(f"\n{'='*60}\nDS RELIABILITY ANALYSIS\n{'='*60}")
@@ -620,6 +709,7 @@ def run_llm_aggregation(
     clients: dict,
     genai: Any,
     HttpOptions: Any,
+    include_confidence: bool = True,
 ) -> tuple[str, float | None, float | None, dict[str, str | None]] | None:
     method = config.AGGREGATOR_LLM
 
@@ -648,12 +738,13 @@ def run_llm_aggregation(
         rel_score = rel_analysis.get("reliability_score", {}).get(fixed_model)
         print(f"  ds_rank selected: {fixed_model} (rank=1, reliability={rel_score})")
 
-    # Output path
+    # Output path — append _noconf when confidence is stripped from prompt
+    conf_suffix = "" if include_confidence else "_noconf"
     if method == "random":
-        out_path = out_dir(lang) / f"llm_agg_random_seed{config.SEED}_{lang}.json"
+        out_path = out_dir(lang) / f"llm_agg_random_seed{config.SEED}{conf_suffix}_{lang}.json"
     else:
         short = fixed_model.split("/")[-1].lower().replace(".", "_").replace("-", "_")
-        out_path = out_dir(lang) / f"llm_agg_{method}_{short}_{lang}.json"
+        out_path = out_dir(lang) / f"llm_agg_{method}_{short}{conf_suffix}_{lang}.json"
 
     # Resume — only skip samples that already have a valid label; retry errors
     completed: list[dict] = []
@@ -708,7 +799,7 @@ def run_llm_aggregation(
                 agg_model = fixed_model if fixed_model in eligible else random.choice(eligible)
 
             print(f"  [{idx}/{len(records)}] sample_id={sid}  agg={agg_model}", end=" ... ", flush=True)
-            prompt = build_prompt(record, eligible)
+            prompt = build_prompt(record, eligible, include_confidence=include_confidence)
             raw, error = dispatch(agg_model, prompt, clients, genai, HttpOptions)
             agg_label, agg_reason = extract_label_and_reason(raw) if raw else (None, None)
             gold = record.get("gold_label")
@@ -811,7 +902,11 @@ def run_llm_aggregation(
     if not errors and not missing:
         print("\n  [OK] All records have labels.")
 
-    row_label = "llm_random" if method == "random" else f"llm_{method}({fixed_model.split('/')[-1]})"
+    conf_tag  = "" if include_confidence else "_noconf"
+    row_label = (
+        f"llm_random{conf_tag}" if method == "random"
+        else f"llm_{method}({fixed_model.split('/')[-1]}){conf_tag}"
+    )
 
     # Build sample_id → aggregator_label map for method kappa computation
     sid_to_label: dict[str, str | None] = {
@@ -835,7 +930,9 @@ def save_method_kappa_json(
 ) -> None:
     """Pairwise kappa between all methods + DS reliability — matches old format."""
     # Display names matching old evaluate_memerag_results.py
-    ALGO_DISPLAY = {"majority": "MV", "owi": "OW-I", "isp": "ISP", "iwmv": "IWMV", "ds": "Dawid-Skene"}
+    ALGO_DISPLAY = {"majority": "MV", "weighted_majority": "WMV",
+                    "owi": "OW-I", "isp": "ISP", "iwmv": "IWMV",
+                    "ds": "Dawid-Skene", "mace": "MACE", "glad": "GLAD"}
 
     method_preds: dict[str, list[str | None]] = {}
     for m in proposers:
@@ -863,11 +960,11 @@ def save_method_kappa_json(
     existing_pairwise = existing.get("method_pairwise_kappa", {})
     # Drop stale entries for the same method type (e.g. old llm_best_bacc(gemma) when
     # current run is llm_best_bacc(qwen)) so only the latest run for each method is kept.
-    if llm_label and "(" in llm_label:
-        method_prefix = llm_label.split("(")[0]
+    if llm_label:
+        # Only remove pairs involving the exact same label — keep _noconf vs with-conf both
         existing_pairwise = {
             k: v for k, v in existing_pairwise.items()
-            if not any(part.split("(")[0] == method_prefix for part in k.split(" vs "))
+            if llm_label not in [part.strip() for part in k.split(" vs ")]
         }
     merged_pairwise = {**existing_pairwise, **pairwise}
 
@@ -905,11 +1002,13 @@ def save_metrics_csv(
     Section 3: DS reliability scores (ds_rank, alpha, beta, true_bacc) — our addition.
     """
     FIELDS = ["kind", "name", "balanced_accuracy", "cohen_kappa", "gap"]
-    ALGO_KIND    = {"majority": "majority_vote", "owi": "weighted_agg",
-                    "isp": "weighted_agg",       "iwmv": "weighted_agg",
-                    "ds": "weighted_agg",         "mace": "weighted_agg"}
-    ALGO_DISPLAY = {"majority": "majority", "owi": "OW-I", "isp": "ISP", "iwmv": "IWMV",
-                    "ds": "Dawid-Skene", "mace": "MACE"}
+    ALGO_KIND    = {"majority": "majority_vote", "weighted_majority": "majority_vote",
+                    "owi": "weighted_agg",        "isp": "weighted_agg",
+                    "iwmv": "weighted_agg",       "ds": "weighted_agg",
+                    "mace": "weighted_agg",       "glad": "weighted_agg"}
+    ALGO_DISPLAY = {"majority": "majority", "weighted_majority": "weighted_majority",
+                    "owi": "OW-I", "isp": "ISP", "iwmv": "IWMV",
+                    "ds": "Dawid-Skene", "mace": "MACE", "glad": "GLAD"}
 
     def _pct_str(v: float | None) -> str:
         return f"{v * 100:.2f}%" if v is not None else "n/a"
@@ -956,36 +1055,35 @@ def save_metrics_csv(
             "aggregator", llm_label, compute_full_metrics(flat, "__p")
         )
 
-    # --- Load existing aggregator rows from previous LLM runs ---
+    # --- Load all previous LLM agg runs directly from their JSON files ---
+    # Scanning JSON files is more reliable than reading the CSV (which can lose rows).
     csv_path = out_dir(lang) / f"metrics_summary_{lang}.csv"
     csv_path.parent.mkdir(parents=True, exist_ok=True)
-    method_prefix = llm_label.split("(")[0] if (llm_label and "(" in llm_label) else None
     existing_agg: dict[tuple[str, str], dict] = {}
-    if csv_path.exists():
+    for agg_json in sorted(out_dir(lang).glob(f"llm_agg_*_{lang}.json")):
         try:
-            with csv_path.open("r", newline="", encoding="utf-8") as fh:
-                reader = csv.DictReader(fh)
-                if "kind" in (reader.fieldnames or []):
-                    for row in reader:
-                        if row.get("kind") == "aggregator":
-                            key = ("aggregator", row["name"])
-                            # Skip stale entries for the same method type as current run
-                            if method_prefix and row["name"].startswith(method_prefix + "("):
-                                continue
-                            if key not in fresh_rows:
-                                bacc_str  = row.get("balanced_accuracy", "n/a")
-                                kappa_str = row.get("cohen_kappa", "n/a")
-                                try:
-                                    gap_val = float(bacc_str.rstrip("%")) - float(kappa_str.rstrip("%"))
-                                    gap_str = f"{gap_val:.2f}%"
-                                except (ValueError, AttributeError):
-                                    gap_str = row.get("gap", "n/a")
-                                existing_agg[key] = {
-                                    "kind": row["kind"], "name": row["name"],
-                                    "balanced_accuracy": bacc_str,
-                                    "cohen_kappa":       kappa_str,
-                                    "gap":               gap_str,
-                                }
+            agg_data = load_json(agg_json)
+            agg_recs = agg_data.get("records", [])
+            if not agg_recs:
+                continue
+            method    = agg_data.get("method", "")
+            model     = agg_data.get("aggregator_model") or ""
+            short_m   = model.split("/")[-1]
+            # Reconstruct the row_label the same way run_llm_aggregation does
+            noconf    = "_noconf" if "_noconf_" in agg_json.stem else ""
+            if method == "random":
+                row_name = f"llm_random{noconf}"
+            else:
+                row_name = f"llm_{method}({short_m}){noconf}"
+            key = ("aggregator", row_name)
+            if key in fresh_rows:
+                continue  # current run will provide this row
+            flat = [
+                {"gold_label": r.get("gold_label"), "__p": r.get("__aggregator")}
+                for r in agg_recs
+            ]
+            stats = compute_full_metrics(flat, "__p")
+            existing_agg[key] = _row("aggregator", row_name, stats)
         except Exception:
             pass
 
@@ -995,7 +1093,8 @@ def save_metrics_csv(
     order: list[tuple[str, str]] = (
         [("individual", m) for m in proposers]
         + ([("majority_vote", "majority")] if "majority" in algo_keys else [])
-        + [(ALGO_KIND[a], ALGO_DISPLAY[a]) for a in ["owi", "isp", "iwmv", "ds", "mace"] if a in algo_keys]
+        + ([("majority_vote", "weighted_majority")] if "weighted_majority" in algo_keys else [])
+        + [(ALGO_KIND[a], ALGO_DISPLAY[a]) for a in ["owi", "isp", "iwmv", "ds", "mace", "glad"] if a in algo_keys]
         + ([("aggregator", llm_label)] if llm_label else [])
         + list(existing_agg.keys())
     )
@@ -1090,6 +1189,8 @@ def main() -> None:
                         help="Limit to first N records (useful for quick checks).")
     parser.add_argument("--no-llm-agg", action="store_true",
                         help="Skip LLM aggregation step (overrides config.AGGREGATOR_LLM).")
+    parser.add_argument("--no-confidence", action="store_true",
+                        help="Strip confidence fields from the aggregator prompt (ablation).")
     parser.add_argument("--dry-run", action="store_true", help="Print what would run, no execution.")
     args = parser.parse_args()
 
@@ -1175,6 +1276,7 @@ def main() -> None:
         clients = init_clients(proposers)
         result  = run_llm_aggregation(
             records, lang, proposers, clients, genai, HttpOptions,
+            include_confidence=not args.no_confidence,
         )
         retry_hint: str | None = None
         if result:
@@ -1183,10 +1285,27 @@ def main() -> None:
             llm_preds     = sid_to_label
             llm_row_label = row_label
 
-    # ── Summary table ─────────────────────────────────────────────────────
+    # ── Summary table — also pull in other aggregator rows saved in CSV ──
     if all_results:
         print(f"\n{'='*60}\nRESULTS SUMMARY\n{'='*60}")
-        print_metrics_table(all_results)
+        csv_path = out_dir(lang) / f"metrics_summary_{lang}.csv"
+        extra_agg: list[tuple[str, float | None, float | None]] = []
+        if csv_path.exists():
+            try:
+                with csv_path.open("r", newline="", encoding="utf-8") as fh:
+                    for row in csv.DictReader(fh):
+                        if row.get("kind") == "aggregator":
+                            name = row.get("name", "")
+                            if name and name != llm_row_label:
+                                try:
+                                    b = float(row["balanced_accuracy"].rstrip("%")) / 100
+                                    k = float(row["cohen_kappa"].rstrip("%")) / 100
+                                except (ValueError, AttributeError):
+                                    b = k = None
+                                extra_agg.append((name, b, k))
+            except Exception:
+                pass
+        print_metrics_table(all_results + extra_agg)
 
     # ── Method pairwise kappa + CSV ───────────────────────────────────────
     print(f"\n{'='*60}\nOUTPUT FILES\n{'='*60}")
